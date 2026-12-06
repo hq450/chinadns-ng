@@ -1464,14 +1464,6 @@ const TCP = struct {
         if (proxied and !g.proxy_can_try())
             return false;
 
-        // If proxy is enabled but the TCP session isn't connected yet, start connecting in background.
-        // We don't queue qmsg here; let server reply SERVFAIL and rely on client retry.
-        if (proxied and self.fdobj == null) {
-            if (!self.flags.starting)
-                self.start();
-            return false;
-        }
-
         const limit: u16 = pending_limit();
         if (self.pending_n >= limit) {
             log.warn(@src(), "too many pending tcp queries to %s: %u (limit:%u)", .{
@@ -1490,8 +1482,9 @@ const TCP = struct {
         self.query_time = g.evloop.time;
         self.query_count +|= 1;
 
-        // must be at the end
-        if (self.fdobj == null)
+        // Keep the first query in the bounded queue while connect() negotiates SOCKS.
+        // start() can retire the session, so it must remain the last operation.
+        if (self.fdobj == null and !self.flags.starting)
             self.start();
 
         return true;

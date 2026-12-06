@@ -32,6 +32,7 @@ build_one() {
   local out="$3"
   "$ZIG_BIN" build \
     -Dwolfssl=true \
+    -Dmem-report=false \
     -Dtarget="$target" \
     -Dcpu="$cpu" \
     -Dmode=fast \
@@ -47,6 +48,7 @@ build_debug_one() {
   local out="$3"
   "$ZIG_BIN" build \
     -Dwolfssl=true \
+    -Dmem-report=false \
     -Dtarget="$target" \
     -Dcpu="$cpu" \
     -Dmode=debug \

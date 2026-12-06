@@ -7,7 +7,7 @@ const Step = std.build.Step;
 const LibExeObjStep = std.build.LibExeObjStep;
 const OptionsStep = std.build.OptionsStep;
 
-const chinadns_version = "2026.01.29";
+const chinadns_version = "2026.12.07";
 
 var _b: *Builder = undefined;
 
