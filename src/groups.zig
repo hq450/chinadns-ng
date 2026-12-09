@@ -151,7 +151,7 @@ pub fn on_start() void {
 
                 for (group.upstream_group.items()) |*upstream| {
                     log.info(src, "tag:%s upstream: %s", .{ tag.name(), upstream.url });
-                    has_tls_upstream = has_tls_upstream or upstream.proto == .tls;
+                    has_tls_upstream = has_tls_upstream or upstream.proto.uses_tls();
                 }
 
                 // [ipset]

@@ -668,7 +668,7 @@ fn opt_proxy_protocol(in_value: ?[]const u8) void {
 
         if (std.mem.eql(u8, name, "tcp")) {
             mask |= g.PROXY_PROTO_TCP;
-        } else if (std.mem.eql(u8, name, "tls")) {
+        } else if (std.mem.eql(u8, name, "tls") or std.mem.eql(u8, name, "doh") or std.mem.eql(u8, name, "https")) {
             mask |= g.PROXY_PROTO_TLS;
         } else if (std.mem.eql(u8, name, "udp")) {
             mask |= g.PROXY_PROTO_UDP;

@@ -38,7 +38,7 @@ fn use_proxy(upstream: *const Upstream) bool {
     const proto_mask = switch (upstream.proto) {
         .udp, .udpi => g.PROXY_PROTO_UDP,
         .tcp, .tcpi => g.PROXY_PROTO_TCP,
-        .tls => g.PROXY_PROTO_TLS,
+        .tls, .doh => g.PROXY_PROTO_TLS,
         else => g.PROXY_PROTO_ALL,
     };
     if ((g.proxy_proto_mask & proto_mask) == 0)
@@ -67,7 +67,9 @@ const Upstream = @This();
 session_id: SessionHandle = 0,
 
 // config
-host: ?cc.ConstStr, // DoT SNI
+host: ?cc.ConstStr, // DoT / DoH SNI
+path: ?cc.ConstStr, // DoH request path (e.g. "/dns-query")
+http_host: ?cc.ConstStr, // DoH HTTP Host header
 url: cc.ConstStr, // for printing
 addr: cc.SockAddr,
 count: ParamValue, // max queries per session (0 means no limit)
@@ -94,10 +96,11 @@ inline fn pending_limit() u16 {
 // ======================================================
 
 /// for `Group.do_add` (at startup)
-fn eql(self: *const Upstream, proto: Proto, addr: *const cc.SockAddr, host: []const u8) bool {
+fn eql(self: *const Upstream, proto: Proto, addr: *const cc.SockAddr, host: []const u8, path: []const u8) bool {
     return self.proto == proto and
         self.addr.eql(addr) and
-        std.mem.eql(u8, cc.strslice_c(self.host orelse ""), host);
+        std.mem.eql(u8, cc.strslice_c(self.host orelse ""), host) and
+        std.mem.eql(u8, cc.strslice_c(self.path orelse ""), path);
 }
 
 /// for `Group.do_add` (at startup)
@@ -108,6 +111,7 @@ fn init(
     host: []const u8,
     ip: []const u8,
     port: u16,
+    path: []const u8,
     count: ParamValue,
     life: ParamValue,
 ) Upstream {
@@ -115,6 +119,22 @@ fn init(
         (g.allocator.dupeZ(u8, host) catch unreachable).ptr
     else
         null;
+
+    const dupe_path: ?cc.ConstStr = if (proto == .doh)
+        (g.allocator.dupeZ(u8, if (path.len > 0) path else "/dns-query") catch unreachable).ptr
+    else
+        null;
+
+    var http_host_buf: [280]u8 = undefined;
+    const dupe_http_host: ?cc.ConstStr = if (proto == .doh) b: {
+        const base = if (host.len > 0) host else ip;
+        const is_v6 = (host.len == 0 and std.mem.indexOfScalar(u8, ip, ':') != null);
+        const hstr = if (proto.is_std_port(port))
+            (if (is_v6) std.fmt.bufPrintZ(&http_host_buf, "[{s}]", .{base}) catch unreachable else std.fmt.bufPrintZ(&http_host_buf, "{s}", .{base}) catch unreachable)
+        else
+            (if (is_v6) std.fmt.bufPrintZ(&http_host_buf, "[{s}]:{d}", .{ base, port }) catch unreachable else std.fmt.bufPrintZ(&http_host_buf, "{s}:{d}", .{ base, port }) catch unreachable);
+        break :b (g.allocator.dupeZ(u8, hstr) catch unreachable).ptr;
+    } else null;
 
     var portbuf: [10]u8 = undefined;
     const url = cc.to_cstr_x(&.{
@@ -127,6 +147,8 @@ fn init(
         ip,
         // #port
         cc.b2v(proto.is_std_port(port), "", cc.snprintf(&portbuf, "#%u", .{cc.to_uint(port)})),
+        // /path (DoH only)
+        if (proto == .doh) (if (path.len > 0) path else "/dns-query") else "",
     });
     const dupe_url = (g.allocator.dupeZ(u8, cc.strslice_c(url)) catch unreachable).ptr;
 
@@ -135,6 +157,8 @@ fn init(
         .proto = proto,
         .addr = addr.*,
         .host = dupe_host,
+        .path = dupe_path,
+        .http_host = dupe_http_host,
         .url = dupe_url,
         .count = count,
         .life = life,
@@ -147,6 +171,10 @@ fn deinit(self: *const Upstream) void {
 
     if (self.host) |host|
         g.allocator.free(cc.strslice_c(host));
+    if (self.path) |p|
+        g.allocator.free(cc.strslice_c(p));
+    if (self.http_host) |hh|
+        g.allocator.free(cc.strslice_c(hh));
 
     g.allocator.free(cc.strslice_c(self.url));
 }
@@ -420,7 +448,7 @@ fn session_kind_matches(comptime T: type, kind: SessionKind) bool {
 fn send(self: *Upstream, qmsg: *RcMsg) bool {
     return nosuspend switch (self.proto) {
         .udpi, .udp => if (self.udp_session()) |s| s.send_query(qmsg) else false,
-        .tcpi, .tcp, .tls => if (self.tcp_session()) |s| s.send_query(qmsg) else false,
+        .tcpi, .tcp, .tls, .doh => if (self.tcp_session()) |s| s.send_query(qmsg) else false,
         else => unreachable,
     };
 }
@@ -1769,23 +1797,138 @@ const TCP = struct {
         defer if (free_rmsg) |rmsg| rmsg.free();
 
         while (true) {
-            // read the len
-            var len: u16 = undefined;
-            self.recv(std.mem.asBytes(&len)) orelse return;
+            var conn_close = false;
+            var rmsg: *RcMsg = undefined;
 
-            // check the len
-            len = cc.ntohs(len);
-            if (len < dns.header_len()) {
-                log.warn(@src(), "recv(%s) failed: invalid len:%u", .{ self.upstream.url, cc.to_uint(len) });
-                return;
-            }
-            if (len > c.DNS_MSG_MAXSIZE) {
-                log.warn(@src(), "recv(%s) failed: oversize len:%u", .{ self.upstream.url, cc.to_uint(len) });
-                return;
-            }
+            if (has_tls and self.upstream.proto == .doh) {
+                var hdr_buf: [2048]u8 = undefined;
+                var hdr_len: usize = 0;
+                while (true) {
+                    if (hdr_len >= hdr_buf.len) {
+                        log.warn(@src(), "recv(%s) failed: http header too large", .{self.upstream.url});
+                        return;
+                    }
+                    self.recv(hdr_buf[hdr_len .. hdr_len + 1]) orelse return;
+                    hdr_len += 1;
+                    if (hdr_len >= 4 and std.mem.eql(u8, hdr_buf[hdr_len - 4 .. hdr_len], "\r\n\r\n"))
+                        break;
+                }
 
-            const rmsg: *RcMsg = if (free_rmsg) |rmsg| rmsg.realloc(len) else RcMsg.new(len);
-            free_rmsg = null;
+                const hdrs = hdr_buf[0..hdr_len];
+                const first_crlf = std.mem.indexOf(u8, hdrs, "\r\n") orelse return;
+                const status_line = hdrs[0..first_crlf];
+                const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse {
+                    log.warn(@src(), "recv(%s) failed: invalid http status", .{self.upstream.url});
+                    return;
+                };
+                const after_sp1 = std.mem.trimLeft(u8, status_line[sp1 + 1 ..], " ");
+                if (after_sp1.len < 3 or !std.mem.eql(u8, after_sp1[0..3], "200")) {
+                    log.warn(@src(), "recv(%s) failed: http status not 200", .{self.upstream.url});
+                    return;
+                }
+
+                var content_len: ?usize = null;
+                var is_chunked = false;
+                var line_it = std.mem.split(u8, hdrs[first_crlf + 2 ..], "\r\n");
+                while (line_it.next()) |line| {
+                    if (line.len == 0) break;
+                    const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                    const key = std.mem.trim(u8, line[0..colon], " \t");
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (std.ascii.eqlIgnoreCase(key, "content-length")) {
+                        content_len = std.fmt.parseInt(usize, val, 10) catch null;
+                    } else if (std.ascii.eqlIgnoreCase(key, "transfer-encoding")) {
+                        if (std.ascii.indexOfIgnoreCase(val, "chunked") != null)
+                            is_chunked = true;
+                    } else if (std.ascii.eqlIgnoreCase(key, "connection")) {
+                        if (std.ascii.indexOfIgnoreCase(val, "close") != null)
+                            conn_close = true;
+                    }
+                }
+
+                if (content_len) |cl| {
+                    if (cl < dns.header_len() or cl > c.DNS_MSG_MAXSIZE) {
+                        log.warn(@src(), "recv(%s) failed: invalid doh len:%u", .{ self.upstream.url, cc.to_uint(cl) });
+                        return;
+                    }
+                    const u16_len = @intCast(u16, cl);
+                    rmsg = if (free_rmsg) |m| m.realloc(u16_len) else RcMsg.new(u16_len);
+                    free_rmsg = null;
+                    rmsg.len = u16_len;
+                    self.recv(rmsg.msg()) orelse {
+                        rmsg.unref();
+                        return;
+                    };
+                } else if (is_chunked) {
+                    var body_buf: [c.DNS_MSG_MAXSIZE]u8 = undefined;
+                    var body_len: usize = 0;
+                    while (true) {
+                        var sz_buf: [32]u8 = undefined;
+                        var sz_len: usize = 0;
+                        while (true) {
+                            if (sz_len >= sz_buf.len) return;
+                            self.recv(sz_buf[sz_len .. sz_len + 1]) orelse return;
+                            sz_len += 1;
+                            if (sz_len >= 2 and sz_buf[sz_len - 2] == '\r' and sz_buf[sz_len - 1] == '\n')
+                                break;
+                        }
+                        var sz_str = std.mem.trim(u8, sz_buf[0 .. sz_len - 2], " \t");
+                        if (std.mem.indexOfScalar(u8, sz_str, ';')) |semi|
+                            sz_str = sz_str[0..semi];
+                        const chunk_sz = std.fmt.parseInt(usize, sz_str, 16) catch return;
+                        if (chunk_sz == 0) {
+                            var crlf: [2]u8 = undefined;
+                            self.recv(&crlf) orelse return;
+                            break;
+                        }
+                        if (body_len + chunk_sz > c.DNS_MSG_MAXSIZE) {
+                            log.warn(@src(), "recv(%s) failed: oversize chunked doh", .{self.upstream.url});
+                            return;
+                        }
+                        self.recv(body_buf[body_len .. body_len + chunk_sz]) orelse return;
+                        body_len += chunk_sz;
+                        var crlf: [2]u8 = undefined;
+                        self.recv(&crlf) orelse return;
+                    }
+                    if (body_len < dns.header_len()) {
+                        log.warn(@src(), "recv(%s) failed: short chunked doh:%u", .{ self.upstream.url, cc.to_uint(body_len) });
+                        return;
+                    }
+                    const u16_len = @intCast(u16, body_len);
+                    rmsg = if (free_rmsg) |m| m.realloc(u16_len) else RcMsg.new(u16_len);
+                    free_rmsg = null;
+                    rmsg.len = u16_len;
+                    @memcpy(rmsg.msg().ptr, &body_buf, u16_len);
+                } else {
+                    log.warn(@src(), "recv(%s) failed: missing content-length", .{self.upstream.url});
+                    return;
+                }
+            } else {
+                // read the len
+                var len: u16 = undefined;
+                self.recv(std.mem.asBytes(&len)) orelse return;
+
+                // check the len
+                len = cc.ntohs(len);
+                if (len < dns.header_len()) {
+                    log.warn(@src(), "recv(%s) failed: invalid len:%u", .{ self.upstream.url, cc.to_uint(len) });
+                    return;
+                }
+                if (len > c.DNS_MSG_MAXSIZE) {
+                    log.warn(@src(), "recv(%s) failed: oversize len:%u", .{ self.upstream.url, cc.to_uint(len) });
+                    return;
+                }
+
+                rmsg = if (free_rmsg) |m| m.realloc(len) else RcMsg.new(len);
+                free_rmsg = null;
+
+                // read the msg
+                rmsg.len = len;
+                self.recv(rmsg.msg()) orelse {
+                    rmsg.unref();
+                    return;
+                };
+            }
 
             // Keep a guard ref during processing to avoid premature free if refcount is corrupted elsewhere.
             _ = rmsg.ref();
@@ -1802,10 +1945,6 @@ const TCP = struct {
                     rmsg.unref(); // drop receiver ref
                 }
             }
-
-            // read the msg
-            rmsg.len = len;
-            self.recv(rmsg.msg()) orelse return;
 
             const prev_idle = self.is_idle();
 
@@ -1825,6 +1964,9 @@ const TCP = struct {
                     return; // stop and free
                 }
             }
+
+            if (conn_close)
+                return;
         }
     }
 
@@ -1895,7 +2037,7 @@ const TCP = struct {
             }
             self.upstream.note_success();
 
-            if (has_tls and self.upstream.proto == .tls) {
+            if (has_tls and self.upstream.proto.uses_tls()) {
                 self.tls.new_ssl(fdobj.fd, self.upstream.host) orelse break :e "unable to create ssl object";
 
                 while (true) {
@@ -1935,7 +2077,7 @@ const TCP = struct {
         const errmsg: ?cc.ConstStr = e: {
             const fdobj = self.fdobj.?;
 
-            if (self.upstream.proto != .tls) {
+            if (!self.upstream.proto.uses_tls()) {
                 var iovec = [_]cc.iovec_t{
                     .{
                         .iov_base = std.mem.asBytes(&cc.htons(qmsg.len)),
@@ -1947,6 +2089,32 @@ const TCP = struct {
                     },
                 };
                 g.evloop.writev(fdobj, &iovec) orelse break :e null;
+            } else if (has_tls and self.upstream.proto == .doh) {
+                var buf: [1024 + c.DNS_QMSG_MAXSIZE]u8 = undefined;
+                const req_path = cc.strslice_c(self.upstream.path orelse "/dns-query");
+                const req_host = cc.strslice_c(self.upstream.http_host orelse "");
+                const hdr = std.fmt.bufPrint(
+                    buf[0..1024],
+                    "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n",
+                    .{ req_path, req_host, qmsg.len },
+                ) catch break :e "doh request header too long";
+                const total_len = hdr.len + qmsg.len;
+                @memcpy(buf[hdr.len..].ptr, qmsg.msg().ptr, qmsg.len);
+                const data = buf[0..total_len];
+
+                while (true) {
+                    var err: c_int = undefined;
+                    cc.SSL_write(self.ssl(), data, &err) orelse switch (err) {
+                        c.WOLFSSL_ERROR_WANT_WRITE => {
+                            g.evloop.wait_writable(fdobj) orelse return null;
+                            continue;
+                        },
+                        else => {
+                            break :e cc.SSL_error_string(err);
+                        },
+                    };
+                    break;
+                }
             } else if (has_tls) {
                 // merge into one ssl record
                 var buf: [2 + c.DNS_QMSG_MAXSIZE]u8 align(2) = undefined;
@@ -1981,7 +2149,7 @@ const TCP = struct {
         const errmsg: ?cc.ConstStr = e: {
             const fdobj = self.fdobj.?;
 
-            if (self.upstream.proto != .tls) {
+            if (!self.upstream.proto.uses_tls()) {
                 g.evloop.read(fdobj, buf) catch |err| switch (err) {
                     error.eof => return null,
                     error.errno => break :e null,
@@ -2023,6 +2191,7 @@ pub const Proto = enum {
     udp, // "udp://1.1.1.1"
     tcp, // "tcp://1.1.1.1"
     tls, // "tls://1.1.1.1"
+    doh, // "https://1.1.1.1/dns-query"
 
     /// "tcp://"
     pub fn from_str(str: []const u8) ?Proto {
@@ -2030,6 +2199,8 @@ pub const Proto = enum {
             .{ .str = "udp://", .proto = .udp },
             .{ .str = "tcp://", .proto = .tcp },
             .{ .str = "tls://", .proto = .tls },
+            .{ .str = "https://", .proto = .doh },
+            .{ .str = "doh://", .proto = .doh },
         } else .{
             .{ .str = "udp://", .proto = .udp },
             .{ .str = "tcp://", .proto = .tcp },
@@ -2049,17 +2220,23 @@ pub const Proto = enum {
             .udp => "udp://",
             .tcp => "tcp://",
             .tls => "tls://",
+            .doh => "https://",
             else => unreachable,
         };
     }
 
+    pub fn uses_tls(self: Proto) bool {
+        return self == .tls or self == .doh;
+    }
+
     pub fn require_host(self: Proto) bool {
-        return self == .tls;
+        return self == .tls or self == .doh;
     }
 
     pub fn std_port(self: Proto) u16 {
         return switch (self) {
             .tls => 853,
+            .doh => 443,
             else => 53,
         };
     }
@@ -2123,31 +2300,65 @@ pub const Group = struct {
         var count = DEFAULT_COUNT;
         var life = DEFAULT_LIFE;
 
-        // ?param=value
+        // ?param=value (only strip count/life params from tail)
         while (std.mem.lastIndexOfScalar(u8, rest, '?')) |i| {
             const name_value = rest[i + 1 ..];
-            rest = rest[0..i];
-            const sep = std.mem.indexOfScalar(u8, name_value, '=') orelse
+            const sep = std.mem.indexOfScalar(u8, name_value, '=') orelse {
+                if (proto == .doh) break;
                 return parse_failed("invalid param format", name_value);
+            };
             const name = name_value[0..sep];
             const value_str = name_value[sep + 1 ..];
-            const value_int = str2int.parse(ParamValue, value_str, 10) orelse
-                return parse_failed("invalid param value", name_value);
             if (std.mem.eql(u8, name, "count")) {
-                count = value_int;
+                count = str2int.parse(ParamValue, value_str, 10) orelse
+                    return parse_failed("invalid param value", name_value);
+                rest = rest[0..i];
             } else if (std.mem.eql(u8, name, "life")) {
-                life = value_int;
+                life = str2int.parse(ParamValue, value_str, 10) orelse
+                    return parse_failed("invalid param value", name_value);
+                rest = rest[0..i];
             } else {
+                if (proto == .doh) break;
                 return parse_failed("unknown param name", name_value);
             }
         }
 
+        // /path (DoH only)
+        const path = b: {
+            if (proto == .doh) {
+                if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                    const p = rest[slash..];
+                    rest = rest[0..slash];
+                    break :b p;
+                }
+                break :b "/dns-query";
+            }
+            break :b "";
+        };
+
         // port
         const port = b: {
             if (std.mem.lastIndexOfScalar(u8, rest, '#')) |i| {
-                const port = rest[i + 1 ..];
+                const port_str = rest[i + 1 ..];
                 rest = rest[0..i];
-                break :b opt.check_port(port) orelse return null;
+                break :b opt.check_port(port_str) orelse return null;
+            }
+            if (proto == .doh) {
+                if (rest.len > 2 and rest[0] == '[') {
+                    if (std.mem.indexOf(u8, rest, "]:")) |i| {
+                        const port_str = rest[i + 2 ..];
+                        rest = rest[1..i];
+                        break :b opt.check_port(port_str) orelse return null;
+                    } else if (rest[rest.len - 1] == ']') {
+                        rest = rest[1 .. rest.len - 1];
+                    }
+                } else if (std.mem.indexOfScalar(u8, rest, ':')) |first_colon| {
+                    if (std.mem.lastIndexOfScalar(u8, rest, ':').? == first_colon) {
+                        const port_str = rest[first_colon + 1 ..];
+                        rest = rest[0..first_colon];
+                        break :b opt.check_port(port_str) orelse return null;
+                    }
+                }
             }
             break :b proto.std_port();
         };
@@ -2158,10 +2369,10 @@ pub const Group = struct {
 
         if (proto == .raw) {
             // `bind_tcp/bind_udp` conditions can't be checked because `opt.parse()` is being executed
-            self.do_add(tag, .udpi, host, ip, port, count, life);
-            self.do_add(tag, .tcpi, host, ip, port, count, life);
+            self.do_add(tag, .udpi, host, ip, port, path, count, life);
+            self.do_add(tag, .tcpi, host, ip, port, path, count, life);
         } else {
-            self.do_add(tag, proto, host, ip, port, count, life);
+            self.do_add(tag, proto, host, ip, port, path, count, life);
         }
     }
 
@@ -2172,13 +2383,14 @@ pub const Group = struct {
         host: []const u8,
         ip: []const u8,
         port: u16,
+        path: []const u8,
         count: ParamValue,
         life: ParamValue,
     ) void {
         const addr = cc.SockAddr.from_text(cc.to_cstr(ip), port);
 
         for (self.items()) |*upstream| {
-            if (upstream.eql(proto, &addr, host)) {
+            if (upstream.eql(proto, &addr, host, path)) {
                 upstream.count = count;
                 upstream.life = life;
                 return;
@@ -2186,7 +2398,7 @@ pub const Group = struct {
         }
 
         const ptr = self.list.addOne(g.allocator) catch unreachable;
-        ptr.* = Upstream.init(tag, proto, &addr, host, ip, port, count, life);
+        ptr.* = Upstream.init(tag, proto, &addr, host, ip, port, path, count, life);
     }
 
     pub fn rm_useless(self: *Group) void {
