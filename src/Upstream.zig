@@ -787,13 +787,13 @@ const UDP = struct {
 
     /// [nosuspend]
     pub fn send_query(self: *UDP, qmsg: *RcMsg) bool {
-        if (get_session_ptr_handle(@ptrCast(*anyopaque, self)) == null or !self.session_node.is_alive())
+        if (get_session_ptr_handle(@ptrCast(*anyopaque, self)) == null or !self.session_node.is_alive() or self.closing)
             return false;
         const limit = pending_limit();
-        if (self.query_list.count() >= limit) {
+        if (self.query_list.count() + self.proxy_pending.items.len >= limit) {
             log.warn(@src(), "too many pending udp queries to %s: %u (limit:%u)", .{
                 self.upstream.url,
-                cc.to_uint(self.query_list.count()),
+                cc.to_uint(self.query_list.count() + self.proxy_pending.items.len),
                 cc.to_uint(limit),
             });
             return false;
@@ -818,16 +818,25 @@ const UDP = struct {
         }
 
         if (self.proxy_enabled and !self.proxy_ready) {
-            // Don't queue queries while the proxy isn't ready; otherwise a boot-time proxy outage
-            // can retain many qmsg buffers and OOM the process. Let server reply SERVFAIL.
             if (!g.proxy_can_try())
                 return false;
+
+            const was_idle = self.is_idle();
+            self.proxy_pending.append(g.allocator, qmsg.ref()) catch {
+                qmsg.unref();
+                return false;
+            };
+            const now = g.evloop.time;
+            self.session_node.on_work(was_idle);
+            self.query_time = now;
+            if (self.oldest_query_time == 0)
+                self.oldest_query_time = now;
 
             if (!self.proxy_starting) {
                 self.proxy_starting = true;
                 co.start(proxy_init, .{self});
             }
-            return false;
+            return true;
         }
 
         self.send_query_now(qmsg);
@@ -940,14 +949,13 @@ const UDP = struct {
             }
         }.f;
 
-        const tcp_fd = net.new_tcp_conn_sock(proxy_addr.family()) orelse return;
-        const pfdobj = EvLoop.Fd.new(tcp_fd);
-
-        var ok = false;
-        defer if (!ok) {
-            pfdobj.cancel();
-            pfdobj.free();
+        const tcp_fd = net.new_tcp_conn_sock(proxy_addr.family()) orelse {
+            drop_pending(self);
+            return;
         };
+        const pfdobj = EvLoop.Fd.new(tcp_fd);
+        self.proxy_fdobj = pfdobj;
+        self.proxy_fd_canceled = false;
 
         g.evloop.connect(pfdobj, &proxy_addr) orelse {
             log.warn(@src(), "connect(%s) failed: (%d) %m", .{ proxy, cc.errno() });
@@ -1007,9 +1015,13 @@ const UDP = struct {
         };
         self.proxy_prefix_len = cc.to_u8(n);
 
-        self.proxy_fdobj = pfdobj;
+        if (self.closing) {
+            drop_pending(self);
+            return;
+        }
+
         self.proxy_ready = true;
-        ok = true;
+        self.proxy_starting = false;
         g.proxy_note_success();
 
         if (g.verbose()) {
@@ -1019,17 +1031,33 @@ const UDP = struct {
             log.info(@src(), "socks5 udp relay: %s#%u", .{ &ip, cc.to_uint(port) });
         }
 
-        // flush pending queries
-        for (self.proxy_pending.items) |qmsg| {
-            nosuspend self.send_query_now(qmsg);
-            qmsg.unref();
+        // Detach and flush pending queries in a dedicated scope so the slice and RcMsg
+        // refs are released immediately rather than pinned for the lifetime of the control TCP socket.
+        {
+            var pending = self.proxy_pending;
+            self.proxy_pending = .{};
+            defer {
+                for (pending.items) |qmsg|
+                    qmsg.unref();
+                pending.deinit(g.allocator);
+            }
+            for (pending.items) |qmsg| {
+                if (!self.closing)
+                    nosuspend self.send_query_now(qmsg);
+            }
         }
-        self.proxy_pending.clearAndFree(g.allocator);
+
+        // Keep the SOCKS5 TCP control channel alive per RFC 1928 and tear down the UDP
+        // session immediately if the proxy closes or restarts.
+        var eof_buf: [1]u8 = undefined;
+        while (!self.closing) {
+            g.evloop.read(pfdobj, &eof_buf) catch break;
+        }
     }
 
     /// no outstanding queries
     fn is_idle(self: *const UDP) bool {
-        return self.query_list.count() == 0;
+        return self.query_list.count() == 0 and self.proxy_pending.items.len == 0;
     }
 
     /// no more queries will be sent. \
@@ -1087,8 +1115,11 @@ const UDP = struct {
         for (self.stale_buf.items) |qid|
             _ = self.query_list.remove(qid);
 
-        if (!was_idle and self.is_idle())
+        if (!was_idle and self.is_idle()) {
+            if (self.query_list.capacity() > 64)
+                self.query_list.clearAndFree(g.allocator);
             self.session_node.on_idle();
+        }
 
         self.oldest_query_time = oldest;
     }
@@ -1156,6 +1187,8 @@ const UDP = struct {
 
             // all queries completed
             if (self.is_idle()) {
+                if (self.query_list.capacity() > 64)
+                    self.query_list.clearAndFree(g.allocator);
                 if (!prev_idle)
                     self.session_node.on_idle();
 

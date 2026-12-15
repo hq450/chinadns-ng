@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026.12.15
+- Fix SOCKS5 UDP ASSOCIATE session lifecycle: queue pending UDP queries during handshake, keep the TCP control channel alive per RFC 1928, and tear down immediately on proxy EOF/restart.
+
 ## 2026.12.07
 - Queue DNS queries during SOCKS TCP setup so the first lookup succeeds on a new or renewed session.
 
