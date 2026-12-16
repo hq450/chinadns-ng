@@ -116,7 +116,7 @@ pub var ca_certs: DynStr = .{};
 /// proxy for trust upstream dns (socks5://ip:port)
 pub var proxy_server: ?cc.ConstStr = null;
 pub var proxy_addr: ?cc.SockAddr = null;
-pub var proxy_group_mask: u16 = 0; // bitset: 1 << Tag.int()
+pub var proxy_group_mask: u32 = 0; // bitset: 1 << Tag.int()
 pub const PROXY_PROTO_TCP: u8 = 1 << 0;
 pub const PROXY_PROTO_TLS: u8 = 1 << 1;
 pub const PROXY_PROTO_UDP: u8 = 1 << 2;

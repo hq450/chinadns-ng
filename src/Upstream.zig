@@ -44,9 +44,9 @@ fn use_proxy(upstream: *const Upstream) bool {
     if ((g.proxy_proto_mask & proto_mask) == 0)
         return false;
     const tag_int = upstream.tag.int();
-    if (tag_int >= 16)
+    if (tag_int >= 32)
         return false;
-    return (g.proxy_group_mask & (@as(u16, 1) << @intCast(u4, tag_int))) != 0;
+    return (g.proxy_group_mask & (@as(u32, 1) << @intCast(u5, tag_int))) != 0;
 }
 
 // ======================================================

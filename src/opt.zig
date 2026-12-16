@@ -617,14 +617,14 @@ fn opt_proxy_server(in_value: ?[]const u8) void {
 
     // keep backward compatibility: proxy trust group by default
     if (g.proxy_group_mask == 0)
-        g.proxy_group_mask = (@as(u16, 1) << @intCast(u4, Tag.gfw.int()));
+        g.proxy_group_mask = (@as(u32, 1) << @intCast(u5, Tag.gfw.int()));
 }
 
 fn opt_proxy_group(in_value: ?[]const u8) void {
     const src = @src();
     const value = in_value.?;
 
-    var mask: u16 = 0;
+    var mask: u32 = 0;
 
     var it = std.mem.split(u8, value, ",");
     while (it.next()) |raw_name| {
@@ -641,10 +641,10 @@ fn opt_proxy_group(in_value: ?[]const u8) void {
             invalid_optvalue(src, value);
 
         const tag_int = tag.int();
-        if (tag_int >= 16)
+        if (tag_int >= 32)
             invalid_optvalue(src, value);
 
-        mask |= (@as(u16, 1) << @intCast(u4, tag_int));
+        mask |= (@as(u32, 1) << @intCast(u5, tag_int));
     }
 
     if (mask == 0)

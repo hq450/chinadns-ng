@@ -23,8 +23,10 @@
 /* for L1 map */
 #define MAX_COLLISION 4
 
-/* u32 (bit-field) */
-#define NAMEADDR_BIT 29
+/* u32 (bit-field): 27-bit arena addr (up to 128 MiB) + 5-bit tag/state (0..31) */
+#define NAMEADDR_BIT 27
+
+_Static_assert(TAG__MAX < (1u << (32 - NAMEADDR_BIT)), "TAG__MAX exceeds dnl tag bit-field width");
 
 #define NAMEADDR_END ((U32C(1) << NAMEADDR_BIT) - 1)
 

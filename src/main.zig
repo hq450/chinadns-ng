@@ -288,7 +288,7 @@ pub fn main() u8 {
     log.info(src, "default domain name tag: %s", .{g.default_tag.name()});
 
     if (g.proxy_server) |proxy| {
-        var buf: [128:0]u8 = undefined;
+        var buf: [256:0]u8 = undefined;
         var n: usize = 0;
 
         var tag_v: u8 = 0; // make zls 0.12 happy
@@ -296,9 +296,9 @@ pub fn main() u8 {
             const tag = Tag.from_int(tag_v);
             if (!tag.valid() or tag == .none or tag.is_null())
                 continue;
-            if (tag_v >= 16)
+            if (tag_v >= 32)
                 continue;
-            if ((g.proxy_group_mask & (@as(u16, 1) << @intCast(u4, tag_v))) == 0)
+            if ((g.proxy_group_mask & (@as(u32, 1) << @intCast(u5, tag_v))) == 0)
                 continue;
 
             const name = cc.strslice_c(tag.name());
