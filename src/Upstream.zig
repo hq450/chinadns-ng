@@ -1288,6 +1288,7 @@ const TCP = struct {
         stopping: bool = false, // stop()
         in_sender: bool = false, // query_sender()
         stop_requested: bool = false, // stop requested while query_sender is active
+        conn_replied: bool = false, // current TCP/TLS connection has received at least one valid reply
     } = .{},
 
     const TLS_ = if (has_tls) TLS else struct {};
@@ -1593,24 +1594,36 @@ const TCP = struct {
     }
 
     fn stop(self: *TCP) void {
-        if (self.active > 1 or self.flags.in_sender) {
-            self.flags.stop_requested = true;
-            self.send_list.cancel_wait();
-            if (self.fdobj) |fdobj| if (!self.fd_canceled) {
-                fdobj.cancel();
-                self.fd_canceled = true;
-            };
-            return;
-        }
-
         if (self.flags.stopping or self.flags.freed)
             return;
+
+        if (self.active > 0 or self.flags.in_sender) {
+            self.flags.stop_requested = true;
+            // Pin `self` while canceling the peer coroutine so a re-entrant free()
+            // inside the peer cannot destroy `self` before this frame finishes.
+            self.active += 1;
+            self.send_list.cancel_wait();
+            if (self.fdobj) |fdobj| if (!self.fd_canceled) {
+                self.fd_canceled = true;
+                fdobj.cancel();
+            };
+            assert(self.active > 0);
+            self.active -= 1;
+            if (self.flags.closing) {
+                if (self.active == 0)
+                    self.free();
+                return;
+            }
+            if (self.active > 0 or self.flags.in_sender)
+                return;
+        }
 
         {
             // cleanup
             self.flags.stopping = true;
             defer self.flags.stopping = false;
             self.flags.stop_requested = false;
+            self.flags.conn_replied = false;
 
             self.send_list.cancel_wait();
 
@@ -1764,6 +1777,8 @@ const TCP = struct {
             assert(self.send_list.is_empty());
 
         self.create_time = g.evloop.time;
+        self.flags.stop_requested = false;
+        self.flags.conn_replied = false;
 
         self.flags.starting = true;
         co.start(query_sender, .{self});
@@ -1781,11 +1796,14 @@ const TCP = struct {
         self.active += 1;
         defer {
             self.flags.in_sender = false;
-            self.stop();
             assert(self.active > 0);
             self.active -= 1;
-            if (self.flags.closing)
-                self.free();
+            if (self.flags.closing) {
+                if (self.active == 0)
+                    self.free();
+            } else {
+                self.stop();
+            }
         }
         self.flags.in_sender = true;
 
@@ -1819,11 +1837,14 @@ const TCP = struct {
 
         self.active += 1;
         defer {
-            self.stop();
             assert(self.active > 0);
             self.active -= 1;
-            if (self.flags.closing)
-                self.free();
+            if (self.flags.closing) {
+                if (self.active == 0)
+                    self.free();
+            } else {
+                self.stop();
+            }
         }
 
         var free_rmsg: ?*RcMsg = null;
@@ -1982,6 +2003,7 @@ const TCP = struct {
             const prev_idle = self.is_idle();
 
             // update ack_list
+            self.flags.conn_replied = true;
             self.on_recv_msg(rmsg);
 
             // will modify the msg.id
@@ -2173,6 +2195,12 @@ const TCP = struct {
             return;
         };
 
+        // If a previously healthy reused connection breaks on send (e.g. peer closed idle socket
+        // right as the query was written), allow one immediate reconnect+resend without backoff.
+        if (self.flags.conn_replied) {
+            self.flags.conn_replied = false;
+            return null;
+        }
         return self.on_error("send", errmsg);
     }
 
@@ -2184,7 +2212,11 @@ const TCP = struct {
 
             if (!self.upstream.proto.uses_tls()) {
                 g.evloop.read(fdobj, buf) catch |err| switch (err) {
-                    error.eof => return null,
+                    error.eof => {
+                        if (self.pending_n > 0 and !self.flags.conn_replied)
+                            self.upstream.note_fail();
+                        return null;
+                    },
                     error.errno => break :e null,
                 };
             } else if (has_tls) {
@@ -2193,6 +2225,8 @@ const TCP = struct {
                     var err: c_int = undefined;
                     const n = cc.SSL_read(self.ssl(), buf[nread..], &err) orelse switch (err) {
                         c.WOLFSSL_ERROR_ZERO_RETURN => { // TLS EOF
+                            if (self.pending_n > 0 and !self.flags.conn_replied)
+                                self.upstream.note_fail();
                             return null;
                         },
                         c.WOLFSSL_ERROR_WANT_READ => {
@@ -2210,6 +2244,10 @@ const TCP = struct {
             return;
         };
 
+        if (self.flags.conn_replied) {
+            self.flags.conn_replied = false;
+            return null;
+        }
         return self.on_error("recv", errmsg);
     }
 };
